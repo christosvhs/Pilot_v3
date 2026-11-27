@@ -1,0 +1,189 @@
+#!/bin/bash
+#SBATCH --job-name=pilot3-local-gpu
+#SBATCH --partition=ml-cluster
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=24
+#SBATCH --mem=256G
+#
+# Runs the whole Pilot3 stack on the allocated GPU node, no Docker and no BSC tunnel:
+#
+#   vLLM  Llama-Krikri-8B-Instruct   127.0.0.1:$KRIKRI_PORT/v1
+#   vLLM  salamandra-7b-instruct     127.0.0.1:$SALAMANDRA_PORT/v1  (only with ENABLE_SALAMANDRA=1)
+#   Pilot3 pipeline (uvicorn)        127.0.0.1:$PILOT3_PORT
+#   Playground UI (gradio)           0.0.0.0:$UI_PORT
+#
+# Use either from an interactive allocation:
+#   srun --partition=ml-cluster --nodes=1 --ntasks=1 --gres=gpu:1 --cpus-per-task=24 --mem=256G --pty bash -i
+#   bash slurm/run_local_gpu.sh
+# or as a batch job (the cluster's sbatch wrapper needs the flags on the command line):
+#   sbatch --partition=ml-cluster --nodes=1 --ntasks=1 --gres=gpu:1 --cpus-per-task=24 --mem=256G slurm/run_local_gpu.sh
+# Run slurm/setup.sh once beforehand. Ctrl-C (or job end) stops all services.
+set -euo pipefail
+
+REPO="${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+cd "$REPO"
+
+# Run only where a GPU is visible: a Slurm GPU job or a dedicated GPU server, never the
+# cluster's login node (which has none).
+if ! nvidia-smi -L >/dev/null 2>&1; then
+    echo "No GPU visible on $(hostname). On the cluster, run this inside a GPU job (srun/sbatch)." >&2
+    exit 1
+fi
+
+# Pin the HF cache to the shared one setup.sh filled. Interactive shells on the GPU nodes get
+# HF_HOME from /etc/profile.d/ml_caches.sh, a node-local dir that may not be writable by us.
+export HF_HOME="${PILOT3_HF_HOME:-$HOME/.cache/huggingface}"
+
+SALAMANDRA_HF_ID="${SALAMANDRA_HF_ID:-BSC-LT/salamandra-7b-instruct}"
+KRIKRI_HF_ID="${KRIKRI_HF_ID:-ilsp/Llama-Krikri-8B-Instruct}"
+# Served names must match what pilot3/generator.py requests.
+SALAMANDRA_NAME="${PILOT3_SALAMANDRA_MODEL:-salamandra-7b-instruct}"
+KRIKRI_NAME="${PILOT3_KRIKRI_MODEL:-Llama-Krikri-8B-Instruct}"
+
+SALAMANDRA_PORT="${SALAMANDRA_PORT:-9001}"
+KRIKRI_PORT="${KRIKRI_PORT:-9002}"
+PILOT3_PORT="${PILOT3_PORT:-8000}"
+UI_PORT="${UI_PORT:-8086}"
+
+# Salamandra's native window is 8192; Krikri supports more but we keep both equal so the
+# pipeline's single PILOT3_MODEL_MAX_CONTEXT applies to whichever is selected.
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-8192}"
+# Fraction of the GPU each vLLM instance may take. 2 x 0.40 on an 80 GB H100 leaves ~16 GB
+# for the retriever and CUDA contexts.
+GPU_MEM_FRACTION="${GPU_MEM_FRACTION:-0.40}"
+# The UI offers only Krikri (PILOT3_HIDDEN in gradio_app/app_handlers.py), so Salamandra is
+# off by default. Enabling it needs its weights: ENABLE_SALAMANDRA=1 bash slurm/setup.sh.
+ENABLE_SALAMANDRA="${ENABLE_SALAMANDRA:-0}"
+ENABLE_KRIKRI="${ENABLE_KRIKRI:-1}"
+if [ "$ENABLE_SALAMANDRA" != "1" ] && [ "$ENABLE_KRIKRI" != "1" ]; then
+    echo "Both ENABLE_SALAMANDRA and ENABLE_KRIKRI are off; nothing to serve." >&2
+    exit 1
+fi
+
+LOG_DIR="$REPO/logs/${SLURM_JOB_ID:-$(date +%Y%m%d-%H%M%S)}"
+mkdir -p "$LOG_DIR"
+
+for venv in .venv-vllm pilot3/.venv .venv-ip; do
+    [ -x "$venv/bin/python" ] || { echo "Missing $venv — run slurm/setup.sh first." >&2; exit 1; }
+done
+
+port_in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+for p in "$SALAMANDRA_PORT" "$KRIKRI_PORT" "$PILOT3_PORT" "$UI_PORT"; do
+    if port_in_use "$p"; then
+        echo "Port $p is already in use on $(hostname). Override it, e.g. SALAMANDRA_PORT=19001." >&2
+        exit 1
+    fi
+done
+
+# Processes outside Slurm (e.g. Docker containers on the node) can occupy the GPU we were
+# given; vLLM would then fail on startup with a less obvious error.
+n_vllm=$(( (ENABLE_SALAMANDRA == 1) + (ENABLE_KRIKRI == 1) ))
+# nvidia-smi ignores CUDA_VISIBLE_DEVICES, so query the first visible GPU explicitly.
+gpu_index="${CUDA_VISIBLE_DEVICES:-0}"; gpu_index="${gpu_index%%,*}"
+read -r used_mib total_mib < <(nvidia-smi -i "$gpu_index" --query-gpu=memory.used,memory.total --format=csv,noheader,nounits | tr -d ,)
+need_mib=$(awk -v t="$total_mib" -v f="$GPU_MEM_FRACTION" -v n="$n_vllm" 'BEGIN { printf "%d", t * f * n }')
+if [ $(( total_mib - used_mib )) -lt "$need_mib" ]; then
+    echo "GPU on $(hostname) has $(( (total_mib - used_mib) / 1024 )) GiB free; vLLM needs ~$(( need_mib / 1024 )) GiB." >&2
+    echo "It is used by other processes. On Slurm, resubmit with --exclude=$(hostname);" >&2
+    echo "on a dedicated server, pick a free GPU with CUDA_VISIBLE_DEVICES." >&2
+    exit 1
+fi
+
+PIDS=()
+cleanup() {
+    trap - EXIT INT TERM
+    echo "Stopping services..."
+    for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+    wait 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+wait_http() {  # url, name, pid, timeout_s
+    local url=$1 name=$2 pid=$3 timeout=$4 t=0
+    echo -n "Waiting for $name"
+    until curl -sf -o /dev/null "$url"; do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            echo; echo "$name exited; see $LOG_DIR" >&2; exit 1
+        fi
+        if [ "$t" -ge "$timeout" ]; then
+            echo; echo "$name not ready after ${timeout}s; see $LOG_DIR" >&2; exit 1
+        fi
+        sleep 5; t=$((t + 5)); echo -n "."
+    done
+    echo " ready"
+}
+
+start_vllm() {  # hf_id, served_name, port, log_name
+    # The venv's bin must be on PATH: FlashInfer JIT-compiles kernels with its `ninja`.
+    PATH="$REPO/.venv-vllm/bin:$PATH" .venv-vllm/bin/vllm serve "$1" \
+        --served-model-name "$2" \
+        --host 127.0.0.1 --port "$3" \
+        --dtype bfloat16 \
+        --max-model-len "$MAX_MODEL_LEN" \
+        --gpu-memory-utilization "$GPU_MEM_FRACTION" \
+        > "$LOG_DIR/$4.log" 2>&1 &
+    PIDS+=($!)
+}
+
+# Start the vLLM instances one after the other: each sizes its KV cache from the memory
+# free at startup, so concurrent starts can race for the same memory.
+if [ "$ENABLE_SALAMANDRA" = "1" ]; then
+    start_vllm "$SALAMANDRA_HF_ID" "$SALAMANDRA_NAME" "$SALAMANDRA_PORT" vllm-salamandra
+    wait_http "http://127.0.0.1:$SALAMANDRA_PORT/health" "vLLM Salamandra" "${PIDS[-1]}" 1200
+fi
+
+if [ "$ENABLE_KRIKRI" = "1" ]; then
+    start_vllm "$KRIKRI_HF_ID" "$KRIKRI_NAME" "$KRIKRI_PORT" vllm-krikri
+    wait_http "http://127.0.0.1:$KRIKRI_PORT/health" "vLLM Krikri" "${PIDS[-1]}" 1200
+fi
+
+# Pilot3 pipeline. These replace the tunnel endpoints from pilot3/.env.
+(
+    cd pilot3
+    # Fallback endpoint for any model without its own base: whichever vLLM is running.
+    if [ "$ENABLE_SALAMANDRA" = "1" ]; then fallback_port="$SALAMANDRA_PORT"; else fallback_port="$KRIKRI_PORT"; fi
+    export LLM_API_BASE="http://127.0.0.1:$fallback_port/v1"
+    export LLM_API_KEY=EMPTY
+    export PILOT3_SALAMANDRA_API_BASE="http://127.0.0.1:$SALAMANDRA_PORT/v1"
+    export PILOT3_KRIKRI_API_BASE="http://127.0.0.1:$KRIKRI_PORT/v1"
+    export PILOT3_SALAMANDRA_MODEL="$SALAMANDRA_NAME"
+    export PILOT3_KRIKRI_MODEL="$KRIKRI_NAME"
+    export PILOT3_MODEL_MAX_CONTEXT="$MAX_MODEL_LEN"
+    export PYTHONUNBUFFERED=1
+    exec .venv/bin/uvicorn server:app --host 127.0.0.1 --port "$PILOT3_PORT"
+) > "$LOG_DIR/pilot3-server.log" 2>&1 &
+PIDS+=($!)
+# First start downloads the BGE-M3 retriever and its Chroma index (~2.4 GB).
+wait_http "http://127.0.0.1:$PILOT3_PORT/health" "Pilot3 pipeline" "${PIDS[-1]}" 1800
+
+# Playground UI (same env as the UI Dockerfile / docker-compose, with local paths).
+(
+    export PERSISTENT_DATA="$REPO/playground-data"
+    export PILOT3_ENDPOINT="http://127.0.0.1:$PILOT3_PORT"
+    export ELOQ_PROBE_MODELS_ON_LOAD=false
+    export LLM_BACKEND=bsc
+    export GRADIO_SERVER_NAME=0.0.0.0
+    export GRADIO_SERVER_PORT="$UI_PORT"
+    export PYTHONUNBUFFERED=1
+    .venv-ip/bin/python -m prep_scripts.prepare_users
+    exec .venv-ip/bin/python -m gradio_app.app
+) > "$LOG_DIR/ui.log" 2>&1 &
+PIDS+=($!)
+wait_http "http://127.0.0.1:$UI_PORT/" "Playground UI" "${PIDS[-1]}" 600
+
+NODE="$(hostname)"
+cat <<EOF
+
+All services are up on $NODE. Logs: $LOG_DIR
+UI: http://$NODE:$UI_PORT
+From your machine, forward the port through the login node, e.g.:
+  ssh -N -L $UI_PORT:$NODE:$UI_PORT <user>@<login-node>
+then open http://localhost:$UI_PORT  (Task configuration: "Pilot3 RAG (Call Center)").
+Press Ctrl-C (or end the job) to stop everything.
+EOF
+
+# Exit (and clean up) as soon as any service dies.
+wait -n "${PIDS[@]}"
+echo "A service exited; see $LOG_DIR" >&2

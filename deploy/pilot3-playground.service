@@ -1,0 +1,31 @@
+# systemd unit for running the Pilot3 playground permanently on a dedicated GPU server.
+# Install (adjust User and the two paths first):
+#   sudo cp deploy/pilot3-playground.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now pilot3-playground
+# Logs: journalctl -u pilot3-playground -f   and   <repo>/logs/<timestamp>/
+[Unit]
+Description=Pilot3 RAG playground (vLLM Krikri, pipeline, UI on :8086)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=CHANGE_ME
+WorkingDirectory=/opt/eloquence-interactive-playground
+# GPU to use (index as in nvidia-smi).
+Environment=CUDA_VISIBLE_DEVICES=0
+# Optional overrides, see the deployment guide:
+#Environment=UI_PORT=8086
+#Environment=GPU_MEM_FRACTION=0.40
+#Environment=PILOT3_HF_HOME=/data/hf-cache
+ExecStart=/bin/bash /opt/eloquence-interactive-playground/slurm/run_local_gpu.sh
+# The script exits when any service dies; systemd then restarts the whole stack.
+Restart=on-failure
+RestartSec=30
+# Stopping kills the script and every child (vLLM, pipeline, UI).
+KillMode=control-group
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

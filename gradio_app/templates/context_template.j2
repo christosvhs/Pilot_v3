@@ -1,0 +1,13 @@
+If you are using fact derived from a document, provide a number given as "Doc no. x" as a reference.
+Include the number in brackets after the passage, in format "[doc x]"
+For example:
+The capital of Czechia is Prague [doc 2].
+Use the citations immediately as the information appears in the text.
+
+Context documents:
+{% for doc in documents %}
+---
+Doc no. {{loop.index}}
+{{ doc }}
+
+{% endfor %}

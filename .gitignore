@@ -1,0 +1,22 @@
+/data/
+__pycache__/*
+__pycache__/
+__pycache__
+.env
+.venv/
+.venv-ip/
+pilot3/.venv/
+./configurations/indexes.json
+.Dockerfile.swp
+/playground-data-review/
+/remote_vs_data/
+/remote_vs-data/
+playground-data/ip.db
+playground-data/lancedb/
+.venv-vllm/
+logs/
+hf-cache/
+# Per-user chat history and editor files
+playground-data/workspaces/
+.idea/
+*.pyc

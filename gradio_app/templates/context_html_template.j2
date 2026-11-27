@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Information Page</title>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Sans+Pro:wght@400;600&amp;display=swap">
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&amp;display=swap">
+    <style>
+        * {
+            font-family: "Source Sans Pro";
+        }
+
+        .doc-box {
+            padding: 10px;
+            margin-top: 10px;
+            border-radius: 6px;
+            border: 1px solid gray;
+            color: #111 !important;
+            box-shadow: rgba(0, 0, 0, 0.2) 0px 2px 3px 0px;
+        }
+        .doc-score {
+            display: inline-block;
+            padding: 1px 8px;
+            border-radius: 10px;
+            background: #e8eef7;
+            color: #1f3a5f !important;
+            font-family: "IBM Plex Mono", monospace;
+            font-size: 0.8em;
+        }
+        #context_side {
+            max-height: 40em;
+            overflow: auto;
+        }
+    </style>
+</head>
+<body>
+<div id="context_side">
+{% if documents|length == 0 %}
+    <div class="doc-box">
+        No documents retrieved yet.
+    </div>
+{% else %}
+{% for doc in documents %}
+    <div class="doc-box" id="doc_{{loop.index}}">
+        {{ doc | safe}}
+    </div>
+{% endfor %}
+{% endif %}
+</div>
+
+
+</body>
+</html>

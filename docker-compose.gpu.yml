@@ -1,0 +1,136 @@
+# Self-contained GPU stack for a single server: the LLM runs locally in vLLM, so there is no
+# BSC tunnel and no pilot3/.env.
+#
+# On the Slurm cluster: never start it by hand (not on the login node, not in an interactive
+# job). Submit slurm/docker_stack.sbatch, which runs it on the job's GPU node and stops it when
+# the job ends. On a dedicated GPU server: set GPU_DEVICE in .env, then
+#
+#   docker compose -f docker-compose.gpu.yml up -d --build
+#
+# Only the UI port is published. The other services talk over the internal bridge network:
+#
+#   ui (:8086, published) ──▶ pilot3-server:8000 ──▶ vllm-krikri:8000/v1      (GPU)
+#                                                └──▶ vllm-salamandra:8000/v1  (GPU, optional)
+#
+# Salamandra is not offered in the UI (PILOT3_HIDDEN in gradio_app/app_handlers.py), so its
+# vLLM only starts with the "salamandra" profile: add `--profile salamandra` to the command.
+#
+# Settings can be overridden from the shell or a .env file next to this compose file:
+#   UI_PORT, GPU_DEVICE, GPU_MEM_FRACTION, MAX_MODEL_LEN, HF_CACHE_DIR, HF_TOKEN,
+#   RUN_AS (uid:gid the containers run as, default root), RESTART_POLICY (default unless-stopped).
+
+x-vllm: &vllm
+  # Same vLLM version as slurm/setup.sh. CUDA 13 build, needs NVIDIA driver 580 or newer
+  # (the -cu129 variant fails to import: its torchcodec library does not load).
+  # Entrypoint is `vllm serve`, so `command` starts with the model.
+  image: vllm/vllm-openai:v0.31.0
+  restart: ${RESTART_POLICY:-unless-stopped}
+  user: ${RUN_AS:-0:0}
+  ipc: host                                # vLLM needs a large /dev/shm
+  environment:
+    - HF_TOKEN=${HF_TOKEN:-}               # not needed for the current (public) models
+    - HF_HOME=/hf-cache
+    - HOME=/tmp                            # writable for any RUN_AS user (vLLM/triton caches)
+  volumes:
+    - ${HF_CACHE_DIR:-./hf-cache}:/hf-cache
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            # Required, no default: stops a manual `docker compose up` on the cluster (e.g. on
+            # the login node). slurm/docker_stack.sbatch sets it to the job's GPU; on a
+            # dedicated server, set it in .env (e.g. GPU_DEVICE=0).
+            device_ids: ["${GPU_DEVICE:?GPU_DEVICE is not set. On the Slurm cluster, start the stack with slurm/docker_stack.sbatch (see README). On a dedicated server, set GPU_DEVICE in .env}"]
+            capabilities: [gpu]
+  healthcheck:
+    test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+    interval: 15s
+    timeout: 5s
+    # The first start downloads the weights (~16 GB per model) before the server is up.
+    start_period: 30m
+  networks:
+    - pilot3
+
+services:
+  vllm-krikri:
+    <<: *vllm
+    container_name: pilot3-vllm-krikri
+    command: >
+      ilsp/Llama-Krikri-8B-Instruct
+      --served-model-name Llama-Krikri-8B-Instruct
+      --host 0.0.0.0 --port 8000
+      --dtype bfloat16
+      --max-model-len ${MAX_MODEL_LEN:-8192}
+      --gpu-memory-utilization ${GPU_MEM_FRACTION:-0.40}
+
+  vllm-salamandra:
+    <<: *vllm
+    container_name: pilot3-vllm-salamandra
+    profiles: ["salamandra"]
+    command: >
+      BSC-LT/salamandra-7b-instruct
+      --served-model-name salamandra-7b-instruct
+      --host 0.0.0.0 --port 8000
+      --dtype bfloat16
+      --max-model-len ${MAX_MODEL_LEN:-8192}
+      --gpu-memory-utilization ${GPU_MEM_FRACTION:-0.40}
+
+  server:
+    build: ./pilot3
+    image: pilot3-rag:latest
+    # The UI's task config addresses the pipeline as "pilot3-server".
+    container_name: pilot3-server
+    restart: ${RESTART_POLICY:-unless-stopped}
+    user: ${RUN_AS:-0:0}
+    depends_on:
+      vllm-krikri:
+        condition: service_healthy
+    environment:
+      - LLM_API_BASE=http://vllm-krikri:8000/v1
+      - LLM_API_KEY=EMPTY
+      - PILOT3_KRIKRI_API_BASE=http://vllm-krikri:8000/v1
+      - PILOT3_SALAMANDRA_API_BASE=http://vllm-salamandra:8000/v1
+      - PILOT3_KRIKRI_MODEL=Llama-Krikri-8B-Instruct
+      - PILOT3_SALAMANDRA_MODEL=salamandra-7b-instruct
+      - PILOT3_MODEL_MAX_CONTEXT=${MAX_MODEL_LEN:-8192}
+      - HF_HOME=/hf-cache
+      - HOME=/tmp
+      - HF_TOKEN=${HF_TOKEN:-}
+    volumes:
+      # The BGE-M3 retriever and its Chroma index (~2.4 GB), downloaded on first start.
+      - ${HF_CACHE_DIR:-./hf-cache}:/hf-cache
+    command: uvicorn server:app --host 0.0.0.0 --port 8000
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30m
+    networks:
+      - pilot3
+
+  ui:
+    build:
+      context: .
+    image: eloquence-ip-bsc:latest
+    container_name: pilot3-ui
+    restart: ${RESTART_POLICY:-unless-stopped}
+    user: ${RUN_AS:-0:0}
+    depends_on:
+      server:
+        condition: service_healthy
+    ports:
+      - "${UI_PORT:-8086}:8086"
+    environment:
+      - ELOQ_PROBE_MODELS_ON_LOAD=false
+      - HOME=/tmp
+      - PILOT3_ENDPOINT=http://pilot3-server:8000
+    volumes:
+      # User database (ip.db), chat history and the task/model configuration.
+      - ./playground-data:/data:rw
+    networks:
+      - pilot3
+
+networks:
+  pilot3:
+    driver: bridge
