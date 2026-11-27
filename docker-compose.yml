@@ -16,8 +16,12 @@
 #         (set LLM_API_BASE accordingly in pilot3/.env).
 services:
   server:
-    build: ./pilot3
-    image: pilot3-rag:latest
+    build:
+      context: ./pilot3
+      args:
+        # No GPU here: CPU-only torch keeps the image ~4 GB smaller.
+        TORCH_INDEX: https://download.pytorch.org/whl/cpu
+    image: pilot3-rag-cpu:latest
     container_name: pilot3-server
     ports:
       - "8000:8000"                 # exposed on the Mac for debugging / curl

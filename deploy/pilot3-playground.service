@@ -19,7 +19,7 @@ Environment=CUDA_VISIBLE_DEVICES=0
 #Environment=UI_PORT=8086
 #Environment=GPU_MEM_FRACTION=0.40
 #Environment=PILOT3_HF_HOME=/data/hf-cache
-ExecStart=/bin/bash /opt/eloquence-interactive-playground/slurm/run_local_gpu.sh
+ExecStart=/bin/bash /opt/eloquence-interactive-playground/scripts/run_local_gpu.sh
 # The script exits when any service dies; systemd then restarts the whole stack.
 Restart=on-failure
 RestartSec=30

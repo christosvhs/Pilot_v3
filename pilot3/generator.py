@@ -77,7 +77,7 @@ class Generator:
 
     No weights are loaded in this process — `generate()` POSTs to LLM_API_BASE/chat/completions
     and the server applies the model's chat template to the `messages` we send. For the local
-    GPU setup, slurm/run_local_gpu.sh starts one vLLM server per model on this node.
+    GPU setup, scripts/run_local_gpu.sh starts one vLLM server per model on this node.
     """
 
     def __init__(self, model_name: str = DEFAULT_MODEL, max_new_tokens: int = 512, **_ignored):

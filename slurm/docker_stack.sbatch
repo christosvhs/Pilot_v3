@@ -17,6 +17,10 @@
 # Submit from the repo folder (the cluster's sbatch wrapper needs the flags on the command line):
 #   sbatch --partition=ml-cluster --nodes=1 --ntasks=1 --gres=gpu:1 --cpus-per-task=16 \
 #          --mem=64G --time=08:00:00 slurm/docker_stack.sbatch
+# When the stack is up, the job log prints a public link (https://<random>.trycloudflare.com)
+# that anyone can open, and writes it to logs/pilot3-url-<jobid>.txt. The link changes with
+# every job. Users still log in. For no public link (SSH tunnel only), submit with PUBLIC_URL=0:
+#   PUBLIC_URL=0 sbatch ... slurm/docker_stack.sbatch
 # Stop:
 #   scancel <jobid>
 #
@@ -41,6 +45,13 @@ export RUN_AS="$(id -u):$(id -g)"
 export RESTART_POLICY=no
 UI_PORT="${UI_PORT:-8086}"
 export UI_PORT
+PUBLIC_URL="${PUBLIC_URL:-1}"
+# The "public" profile adds the Cloudflare tunnel container. Exported, so that `down` in
+# cleanup() removes the tunnel too.
+if [ "$PUBLIC_URL" = "1" ]; then
+    export COMPOSE_PROFILES=public
+fi
+URL_FILE="logs/pilot3-url-${SLURM_JOB_ID}.txt"
 
 # Create the mounted folders as our user; Docker would create missing ones as root.
 mkdir -p "$HF_CACHE_DIR" playground-data
@@ -58,9 +69,10 @@ cleanup() {
     # If start-up failed, keep the cause in the job log: the containers are removed below.
     if [ "$STARTED" = 0 ] && [ "$status" != 0 ]; then
         echo "[$(date +%T)] Start-up failed. Last lines of each container log:"
-        "${COMPOSE[@]}" logs --tail 40 --no-color || true
+        "${COMPOSE[@]}" logs --tail 200 --no-color || true
     fi
     "${COMPOSE[@]}" down --timeout 20 || true
+    rm -f "$URL_FILE"
     echo "[$(date +%T)] Containers stopped."
 }
 trap cleanup EXIT TERM INT
@@ -71,9 +83,29 @@ echo "[$(date +%T)] Node $(hostname), GPU $GPU_DEVICE, HF cache $HF_CACHE_DIR"
 STARTED=1
 
 echo
-echo "[$(date +%T)] Stack is up. From your machine:"
-echo "    ssh -N -L ${UI_PORT}:$(hostname):${UI_PORT} hyperpod"
-echo "then open http://localhost:${UI_PORT}. Stop with: scancel ${SLURM_JOB_ID}"
+echo "[$(date +%T)] Stack is up."
+if [ "$PUBLIC_URL" = "1" ]; then
+    # The tunnel prints its random URL a few seconds after it starts.
+    URL=""
+    for _ in $(seq 1 60); do
+        URL="$(docker logs pilot3-tunnel 2>&1 | grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' | head -1 || true)"
+        [ -n "$URL" ] && break
+        sleep 2
+    done
+    if [ -n "$URL" ]; then
+        echo "$URL" > "$URL_FILE"
+        echo
+        echo "    Public link (anyone with it can open the login page):  $URL"
+        echo "    Also saved in $URL_FILE"
+        echo
+    else
+        echo "No public link after 2 minutes; see the pilot3-tunnel lines below."
+    fi
+fi
+echo "Without the public link, from your machine:  ssh -N -L ${UI_PORT}:$(hostname):${UI_PORT} hyperpod"
+echo "then open http://localhost:${UI_PORT}."
+echo
+echo "    To stop and take Docker down:  scancel ${SLURM_JOB_ID}"
 echo
 
 # Follow the container logs until the job is cancelled or reaches its time limit.

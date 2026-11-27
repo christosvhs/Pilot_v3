@@ -1,4 +1,5 @@
 import shutil
+import time
 import datetime
 import os
 import json
@@ -17,6 +18,7 @@ from gradio_app.backend.task_handlers import (
     get_task_handler, PILOT3_OPTIONS, PILOT3_DEFAULT, PILOT3_KRIKRI_LABSE, PILOT3_SALAMANDRA,
 )
 from gradio_app.backend.query_llm import LLMHandler
+from gradio_app.turns import TurnQueue
 from gradio_app.helpers import replace_doc_links, _load_json, _save_json, remove_html_tags, extract_docs_from_rendered_template, strip_similarity_badge, _get_user_filepath, check_llm_interface
 from retrievers.client import RetrieverClient
 from settings import settings, USER_FEEDBACK_FILE, USER_HISTORY_FILE, USER_PROMPTS_FILE, USER_RETRIEVERS_FILE
@@ -479,10 +481,61 @@ def _collect_llm_response(response):
     except TypeError:
         return str(response)
 
+# All users share one GPU pipeline: Pilot3 questions are answered one at a time, in order of
+# arrival (gradio_app/turns.py). Others wait with a message and start automatically.
+pilot3_turns = TurnQueue()
+_TURN_POLL_SECONDS = 1.0
+
+
 def interact(history, input_text, llm_name, docs_k, temp, top_p, max_tokens, index_name, system_prompt, task_config_str, language=None, audio_qa_mode=None, text_llm_name=None):
-    """Handles user interaction in the Gradio chat interface."""
+    """Handles user interaction in the Gradio chat interface.
+
+    Yields (chatbot, context_html, rag_column, input_textbox, raw_docs_state, gen_status).
+    """
     task_config = json.loads(task_config_str)
     history = history or []
+    is_pilot3 = str(task_config.get("service", "")).startswith("pilot3")
+    if not is_pilot3:
+        yield from _interact(history, input_text, llm_name, docs_k, temp, top_p, max_tokens, index_name, system_prompt, task_config, language, audio_qa_mode, text_llm_name)
+        return
+
+    ticket = pilot3_turns.join()
+    try:
+        ahead = pilot3_turns.position(ticket)
+        while ahead > 0:
+            people = "question is" if ahead == 1 else "questions are"
+            wait = (
+                f"Another user's question is being answered. You are number {ahead + 1} in "
+                f"line ({ahead} {people} ahead of yours). Please wait: your question will be "
+                "sent automatically."
+            )
+            yield (
+                history + [[input_text, f"<i>{wait}</i>"]],
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                gr.update(value=_status_html(f"Waiting for your turn: number {ahead + 1} in line&hellip;"), visible=True),
+            )
+            time.sleep(_TURN_POLL_SECONDS)
+            ahead = pilot3_turns.position(ticket)
+        pilot3_turns.start(ticket)
+        label, _ = _pilot3_model_label(llm_name)
+        yield (
+            history + [[input_text, ""]],
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(),
+            gr.update(value=_status_html(f"Generating output with {label}&hellip;"), visible=True),
+        )
+        yield from _interact(history, input_text, llm_name, docs_k, temp, top_p, max_tokens, index_name, system_prompt, task_config, language, audio_qa_mode, text_llm_name)
+    finally:
+        # Also runs when the user closes the tab (the generator is closed).
+        pilot3_turns.leave(ticket)
+
+
+def _interact(history, input_text, llm_name, docs_k, temp, top_p, max_tokens, index_name, system_prompt, task_config, language=None, audio_qa_mode=None, text_llm_name=None):
     is_pilot3 = str(task_config.get("service", "")).startswith("pilot3")
     show_docs = bool(task_config.get("RAG")) or is_pilot3
 
@@ -533,6 +586,7 @@ def interact(history, input_text, llm_name, docs_k, temp, top_p, max_tokens, ind
             gr.update(visible=show_docs),
             gr.Textbox(value="", interactive=False),
             documents,
+            gr.update(),
         )
 
 # --- Pilot3 integration helpers ---
@@ -577,6 +631,16 @@ def _pilot3_model_label(llm_name):
     return "Salamandra-7B", "salamandra"
 
 
+def _status_html(message):
+    # Self-styled so the text can't inherit an invisible color/size from the theme.
+    return (
+        '<div style="display:flex;align-items:center;gap:8px;'
+        'color:#5B5EA6;font-weight:600;font-size:14px;padding:4px 2px;">'
+        '<span class="spinner"></span>'
+        f'<span>{message}</span></div>'
+    )
+
+
 def lock_ui_for_generation(llm_name=None, task_config_str=None):
     """Disable controls and show a status saying whether we're switching models or generating.
 
@@ -601,13 +665,7 @@ def lock_ui_for_generation(llm_name=None, task_config_str=None):
     else:
         message = "Generating output&hellip;"
 
-    # Self-styled so the text can't inherit an invisible color/size from the theme.
-    status = (
-        '<div style="display:flex;align-items:center;gap:8px;'
-        'color:#5B5EA6;font-weight:600;font-size:14px;padding:4px 2px;">'
-        '<span class="spinner"></span>'
-        f'<span>{message}</span></div>'
-    )
+    status = _status_html(message)
     return (
         gr.update(interactive=False),  # input_textbox
         gr.update(interactive=False),  # submit_btn

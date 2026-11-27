@@ -16,10 +16,10 @@
 #
 # Use either from an interactive allocation:
 #   srun --partition=ml-cluster --nodes=1 --ntasks=1 --gres=gpu:1 --cpus-per-task=24 --mem=256G --pty bash -i
-#   bash slurm/run_local_gpu.sh
+#   bash scripts/run_local_gpu.sh
 # or as a batch job (the cluster's sbatch wrapper needs the flags on the command line):
-#   sbatch --partition=ml-cluster --nodes=1 --ntasks=1 --gres=gpu:1 --cpus-per-task=24 --mem=256G slurm/run_local_gpu.sh
-# Run slurm/setup.sh once beforehand. Ctrl-C (or job end) stops all services.
+#   sbatch --partition=ml-cluster --nodes=1 --ntasks=1 --gres=gpu:1 --cpus-per-task=24 --mem=256G scripts/run_local_gpu.sh
+# Run scripts/setup.sh once beforehand. Ctrl-C (or job end) stops all services.
 set -euo pipefail
 
 REPO="${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -50,11 +50,12 @@ UI_PORT="${UI_PORT:-8086}"
 # Salamandra's native window is 8192; Krikri supports more but we keep both equal so the
 # pipeline's single PILOT3_MODEL_MAX_CONTEXT applies to whichever is selected.
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-8192}"
-# Fraction of the GPU each vLLM instance may take. 2 x 0.40 on an 80 GB H100 leaves ~16 GB
-# for the retriever and CUDA contexts.
-GPU_MEM_FRACTION="${GPU_MEM_FRACTION:-0.40}"
+# GPU memory for each vLLM instance, in GiB: Krikri with an 8192-token context needs 19.5.
+# The rest of the GPU is left to the retriever (~1.8 GiB), so this fits a 24 GB GPU.
+# Converted to vLLM's --gpu-memory-utilization below; GPU_MEM_FRACTION, if set, is used as is.
+VLLM_GPU_GIB="${VLLM_GPU_GIB:-19.5}"
 # The UI offers only Krikri (PILOT3_HIDDEN in gradio_app/app_handlers.py), so Salamandra is
-# off by default. Enabling it needs its weights: ENABLE_SALAMANDRA=1 bash slurm/setup.sh.
+# off by default. Enabling it needs its weights: ENABLE_SALAMANDRA=1 bash scripts/setup.sh.
 ENABLE_SALAMANDRA="${ENABLE_SALAMANDRA:-0}"
 ENABLE_KRIKRI="${ENABLE_KRIKRI:-1}"
 if [ "$ENABLE_SALAMANDRA" != "1" ] && [ "$ENABLE_KRIKRI" != "1" ]; then
@@ -66,7 +67,7 @@ LOG_DIR="$REPO/logs/${SLURM_JOB_ID:-$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$LOG_DIR"
 
 for venv in .venv-vllm pilot3/.venv .venv-ip; do
-    [ -x "$venv/bin/python" ] || { echo "Missing $venv — run slurm/setup.sh first." >&2; exit 1; }
+    [ -x "$venv/bin/python" ] || { echo "Missing $venv — run scripts/setup.sh first." >&2; exit 1; }
 done
 
 port_in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -83,6 +84,10 @@ n_vllm=$(( (ENABLE_SALAMANDRA == 1) + (ENABLE_KRIKRI == 1) ))
 # nvidia-smi ignores CUDA_VISIBLE_DEVICES, so query the first visible GPU explicitly.
 gpu_index="${CUDA_VISIBLE_DEVICES:-0}"; gpu_index="${gpu_index%%,*}"
 read -r used_mib total_mib < <(nvidia-smi -i "$gpu_index" --query-gpu=memory.used,memory.total --format=csv,noheader,nounits | tr -d ,)
+if [ -z "${GPU_MEM_FRACTION:-}" ]; then
+    GPU_MEM_FRACTION=$(awk -v g="$VLLM_GPU_GIB" -v t="$total_mib" 'BEGIN { printf "%.4f", g * 1024 / t }')
+fi
+echo "vLLM gets --gpu-memory-utilization $GPU_MEM_FRACTION of $(( total_mib / 1024 )) GiB per instance."
 need_mib=$(awk -v t="$total_mib" -v f="$GPU_MEM_FRACTION" -v n="$n_vllm" 'BEGIN { printf "%d", t * f * n }')
 if [ $(( total_mib - used_mib )) -lt "$need_mib" ]; then
     echo "GPU on $(hostname) has $(( (total_mib - used_mib) / 1024 )) GiB free; vLLM needs ~$(( need_mib / 1024 )) GiB." >&2
@@ -178,10 +183,10 @@ cat <<EOF
 
 All services are up on $NODE. Logs: $LOG_DIR
 UI: http://$NODE:$UI_PORT
-From your machine, forward the port through the login node, e.g.:
-  ssh -N -L $UI_PORT:$NODE:$UI_PORT <user>@<login-node>
+If that address is not reachable from your machine, forward the port over SSH, e.g.:
+  ssh -N -L $UI_PORT:$NODE:$UI_PORT <user>@<host you can ssh to>
 then open http://localhost:$UI_PORT  (Task configuration: "Pilot3 RAG (Call Center)").
-Press Ctrl-C (or end the job) to stop everything.
+Press Ctrl-C to stop everything.
 EOF
 
 # Exit (and clean up) as soon as any service dies.

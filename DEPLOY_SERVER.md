@@ -1,16 +1,17 @@
 # Deploying the Pilot3 Playground on a dedicated GPU server
 
 This guide sets up the Pilot3 RAG playground as a permanent service on one Linux GPU server.
-Users then open `http://<server>:8086` in a browser and log in.
+Users then open `http://<server>:8086` in a browser and log in. With Docker, the stack can also
+publish a public link instead (see [Public link](#public-link)).
 
-Everything runs on the server: the LLM, the retrievers, and the UI. The app does not need the
-BSC server, an SSH tunnel, Docker, or any API key.
+Everything runs on the server, on one GPU: the LLM, the retriever, and the UI. The app does not
+need the BSC server, an SSH tunnel, or any API key. A 24 GB GPU is enough.
 
 ```
 Browser ──▶ <server>:8086   Playground UI (gradio)                 the only port exposed
                 │
                 ▼
-            127.0.0.1:8000  Pilot3 pipeline (FastAPI, BGE-M3 retriever + Chroma)
+            127.0.0.1:8000  Pilot3 pipeline (FastAPI, BGE-M3 retriever on the GPU + Chroma)
                 │
                 └──▶ 127.0.0.1:9002  vLLM  Llama-Krikri-8B-Instruct  (GPU)
 ```
@@ -29,23 +30,23 @@ and an NVIDIA driver 580 or newer. GPU, disk and network needs are the same as i
 
 ```bash
 git clone <repo-url> pilot3-playground && cd pilot3-playground
-git checkout feature/pilot3-2machine
 # Replace the test accounts in prep_scripts/prepare_users.py first (see Install, section 2).
 echo "GPU_DEVICE=0" > .env     # which GPU to use (index or UUID from nvidia-smi -L); required
 docker compose -f docker-compose.gpu.yml up -d --build
 ```
 
 This builds the pipeline and UI images, pulls `vllm/vllm-openai`, and starts three containers:
-vLLM with Krikri on the GPU, the pipeline, and the UI. Each waits for the previous one to be
-healthy. The first start takes 20 to 30 minutes, because it downloads the model weights and the
-retriever indexes into `./hf-cache`. Later starts take a few minutes. The containers restart
-on failure and after a reboot.
+vLLM with Krikri, the pipeline with the retriever (both on the GPU), and the UI. Each waits for
+the previous one to be healthy. The first start took 8 minutes in a test on a fast connection:
+it pulls ~32 GB of images and downloads ~18 GB of models and indexes into `./hf-cache`. Later
+starts take 2 to 3 minutes. The containers restart on failure and after a reboot.
 
 | Task | Command |
 |---|---|
 | Status | `docker compose -f docker-compose.gpu.yml ps` |
 | Logs | `docker compose -f docker-compose.gpu.yml logs -f` |
-| Stop | `docker compose -f docker-compose.gpu.yml down` |
+| Public link (with `COMPOSE_PROFILES=public`) | `docker logs pilot3-tunnel 2>&1 \| grep -o 'https://[a-z0-9-]*\.trycloudflare\.com'` |
+| Stop (take Docker down) | `docker compose -f docker-compose.gpu.yml down` |
 | Update | `git pull && docker compose -f docker-compose.gpu.yml up -d --build` |
 
 Settings go in a `.env` file next to the compose file, e.g. `UI_PORT=8086`:
@@ -54,25 +55,46 @@ Settings go in a `.env` file next to the compose file, e.g. `UI_PORT=8086`:
 |---|---|---|
 | `UI_PORT` | `8086` | Port users connect to |
 | `GPU_DEVICE` | none, required | Which GPU to use, e.g. `0` |
-| `GPU_MEM_FRACTION` | `0.40` | Share of GPU memory for the LLM |
+| `VLLM_GPU_GIB` | `19.5` | GPU memory for the LLM in GiB; the rest is left to the retriever. See [GPU memory](#gpu-memory) |
 | `MAX_MODEL_LEN` | `8192` | LLM context window in tokens |
+| `COMPOSE_PROFILES` | none | `public` to also start the public link (see below) |
 | `HF_CACHE_DIR` | `./hf-cache` | Where models and indexes are stored. Must be a plain directory, not a symlink chain |
 
 User accounts and chat history are kept in `./playground-data`. The network notes in
 [section 5](#5-network-access) apply too. Only the UI port is published.
+
+### Public link
+
+To let anyone with a link use the UI, without network access to the server, add
+`COMPOSE_PROFILES=public` to `.env` and run the `up` command again. That starts a Cloudflare
+quick tunnel container, which connects out to Cloudflare; no open port or account is needed.
+Read the link from its log:
+
+```bash
+docker logs pilot3-tunnel 2>&1 | grep -o 'https://[a-z0-9-]*\.trycloudflare\.com'
+```
+
+- The link is random and changes every time the tunnel container restarts (including after a
+  reboot). Quick tunnels have no uptime guarantee: they suit demos and tests, not a permanent
+  service. For a fixed address, use a named Cloudflare tunnel with an account, or a reverse
+  proxy on the server.
+- Anyone with the link reaches the login page, so the login is the only protection. Replace
+  the test accounts first.
+- All traffic, including questions and answers, passes through Cloudflare.
+- The server needs outbound HTTPS and outbound TCP port 7844.
 
 ## 1. Requirements
 
 | | Tested with | Notes |
 |---|---|---|
 | OS | Ubuntu, x86_64 | Any recent Linux with systemd |
-| GPU | 1x NVIDIA H100 80 GB | The LLM uses ~32 GB. For smaller GPUs, see [Tuning](#tuning) |
+| GPU | 1x NVIDIA H100 80 GB, limited to 24 GB-card settings | 24 GB or more, with bf16 support (Ampere or newer, e.g. L4, A10, RTX 3090/4090). See [GPU memory](#gpu-memory) |
 | NVIDIA driver | 580 | Must support CUDA 12.9 or newer |
 | CUDA toolkit (`nvcc`) | 12.9, in `/usr/local/cuda` | vLLM compiles one sampling kernel on first start |
 | RAM | 64 GB or more | |
-| Disk | ~45 GB | ~20 GB model weights, ~20 GB Python environments |
+| Disk | ~45 GB native, ~65 GB Docker | ~18 GB models and indexes, plus ~20 GB Python environments (native) or ~46 GB images (Docker) |
 | Tools | `uv`, `curl`, `git` | Install uv: `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
-| Internet | During setup and first start | HuggingFace and PyPI. Afterwards the app runs offline |
+| Internet | During setup and first start | HuggingFace and PyPI. Afterwards the app runs offline, except for the optional public link |
 
 All models and indexes are public on HuggingFace, so no HF token is needed:
 
@@ -88,7 +110,6 @@ Run the service as a regular user, not root. The guide uses the path
 ```bash
 git clone <repo-url> /opt/eloquence-interactive-playground
 cd /opt/eloquence-interactive-playground
-git checkout feature/pilot3-2machine
 ```
 
 **Set the user accounts before the first start.** The UI creates its login database
@@ -100,22 +121,21 @@ it with your own users and passwords. To change accounts later, stop the service
 Create the Python environments and download the models. This takes about 20 to 30 minutes:
 
 ```bash
-bash slurm/setup.sh
+bash scripts/setup.sh
 ```
 
 This creates three virtualenvs in the repo (`.venv-vllm`, `pilot3/.venv`, `.venv-ip`) and
 downloads the LLM to `~/.cache/huggingface`. To use a different cache location, set
 `PILOT3_HF_HOME=/path`, and set the same value in the systemd unit.
 
-The scripts were first written for a Slurm cluster, which is why they live in `slurm/`. They run
-the same way on any machine where `nvidia-smi` shows a GPU.
+The scripts run on any machine where `nvidia-smi` shows a GPU.
 
 ## 3. First run (foreground)
 
 Start the stack in the foreground once, to check that it works before installing the service:
 
 ```bash
-bash slurm/run_local_gpu.sh
+bash scripts/run_local_gpu.sh
 ```
 
 The script starts the services one at a time and waits for each to be ready. The first start
@@ -170,14 +190,34 @@ foreground runs:
 | `UI_PORT` | `8086` | Port users connect to |
 | `KRIKRI_PORT`, `PILOT3_PORT` | `9002`, `8000` | Internal ports, change only on conflicts |
 | `CUDA_VISIBLE_DEVICES` | `0` | Which GPU to use |
-| `GPU_MEM_FRACTION` | `0.40` | Share of GPU memory for the LLM |
+| `VLLM_GPU_GIB` | `19.5` | GPU memory for the LLM in GiB; the rest is left to the retriever. See [GPU memory](#gpu-memory) |
 | `MAX_MODEL_LEN` | `8192` | LLM context window in tokens |
 | `PILOT3_HF_HOME` | `~/.cache/huggingface` | Model cache, must match the one used by `setup.sh` |
 
-### Tuning
+### GPU memory
 
-- **GPU with less than 80 GB.** Krikri needs ~16 GB for weights, plus KV cache. `GPU_MEM_FRACTION=0.40`
-  of an 80 GB GPU is 32 GB, so on a 48 GB GPU set `GPU_MEM_FRACTION=0.65`. Not tested.
+The LLM and the retriever share one GPU. Measured with the defaults (H100, with vLLM limited to
+the same 19.5 GiB it gets on a 24 GB card):
+
+| Part | GPU memory |
+|---|---|
+| vLLM: Krikri weights (bf16) | 15.3 GiB |
+| vLLM: CUDA graphs, activations | ~2.4 GiB |
+| vLLM: KV cache (one 8,192-token context) | 1.1 GiB |
+| Retriever: BGE-M3 in fp16, CUDA context | 1.8 GiB |
+| **Total** | **20.7 GiB** |
+
+A "24 GB" card has 22.5 GiB (L4, A10) to 24 GiB (RTX 3090/4090) usable, so 1.8 to 3.3 GiB stay
+free. The amount for vLLM is set in GiB (`VLLM_GPU_GIB`), not as a share of the GPU, so the
+same default works on 24 GB and 80 GB cards. On a larger GPU, raising it only adds KV cache,
+which helps with many simultaneous users.
+
+- vLLM fails with a KV cache or `No available memory for the cache blocks` error:
+  `VLLM_GPU_GIB` is too small for `MAX_MODEL_LEN`. Raise it by 0.5, or set `MAX_MODEL_LEN=4096`.
+- The pipeline fails with `CUDA out of memory`: too little is left for the retriever. Lower
+  `VLLM_GPU_GIB` by 0.5, together with `MAX_MODEL_LEN`.
+- `GPU_MEM_FRACTION`, if set, is passed to vLLM as `--gpu-memory-utilization` and
+  overrides `VLLM_GPU_GIB`.
 
 ## 7. Troubleshooting
 
@@ -202,7 +242,7 @@ curl -s localhost:8000/health        # {"status":"ready",...}
 ```bash
 sudo systemctl stop pilot3-playground
 git pull
-bash slurm/setup.sh     # only if requirements changed
+bash scripts/setup.sh     # only if requirements changed
 sudo systemctl start pilot3-playground
 ```
 

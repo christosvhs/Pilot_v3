@@ -2,7 +2,7 @@
 # One-time setup for running the Pilot3 stack on a local GPU (no Docker, no BSC tunnel).
 # Run it on a compute node, not the login node, e.g.:
 #   srun --partition=ml-cluster --nodes=1 --ntasks=1 --gres=gpu:1 --cpus-per-task=24 \
-#        --mem=256G bash slurm/setup.sh
+#        --mem=256G bash scripts/setup.sh
 #
 # Creates three uv virtualenvs (their dependency pins conflict, so they are kept apart):
 #   .venv-vllm     vLLM, serves Salamandra and Krikri behind an OpenAI-compatible API
@@ -50,4 +50,4 @@ echo "== Downloading LLM weights"
 [ "${ENABLE_SALAMANDRA:-0}" = "1" ] && .venv-vllm/bin/hf download "$SALAMANDRA_HF_ID"
 .venv-vllm/bin/hf download "$KRIKRI_HF_ID"
 
-echo "Setup done. Start the stack with: bash slurm/run_local_gpu.sh"
+echo "Setup done. Start the stack with: bash scripts/run_local_gpu.sh"

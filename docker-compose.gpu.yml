@@ -7,23 +7,40 @@
 #
 #   docker compose -f docker-compose.gpu.yml up -d --build
 #
-# Only the UI port is published. The other services talk over the internal bridge network:
+# Only the UI port is published. The other services talk over the internal bridge network.
+# The LLM and the retriever share one GPU (GPU_DEVICE):
 #
-#   ui (:8086, published) ──▶ pilot3-server:8000 ──▶ vllm-krikri:8000/v1      (GPU)
-#                                                └──▶ vllm-salamandra:8000/v1  (GPU, optional)
+#   ui (:8086, published) ──▶ pilot3-server:8000 (retriever, GPU) ──▶ vllm-krikri:8000/v1 (GPU)
+#                                                                └──▶ vllm-salamandra:8000/v1
+#   tunnel (optional) ──▶ ui:8086     public https://<random>.trycloudflare.com link
 #
-# Salamandra is not offered in the UI (PILOT3_HIDDEN in gradio_app/app_handlers.py), so its
-# vLLM only starts with the "salamandra" profile: add `--profile salamandra` to the command.
+# Profiles (add to the command, e.g. `--profile public`):
+#   public      also start the tunnel. Anyone with the link reaches the login page.
+#   salamandra  also serve Salamandra. It is not offered in the UI (PILOT3_HIDDEN in
+#               gradio_app/app_handlers.py); two vLLM instances need a 48 GB or larger GPU.
 #
 # Settings can be overridden from the shell or a .env file next to this compose file:
-#   UI_PORT, GPU_DEVICE, GPU_MEM_FRACTION, MAX_MODEL_LEN, HF_CACHE_DIR, HF_TOKEN,
+#   UI_PORT, GPU_DEVICE, VLLM_GPU_GIB, GPU_MEM_FRACTION, MAX_MODEL_LEN, HF_CACHE_DIR, HF_TOKEN,
 #   RUN_AS (uid:gid the containers run as, default root), RESTART_POLICY (default unless-stopped).
 
+x-gpu: &gpu
+  resources:
+    reservations:
+      devices:
+        - driver: nvidia
+          # Required, no default: stops a manual `docker compose up` on the cluster (e.g. on
+          # the login node). slurm/docker_stack.sbatch sets it to the job's GPU; on a
+          # dedicated server, set it in .env (e.g. GPU_DEVICE=0).
+          device_ids: ["${GPU_DEVICE:?GPU_DEVICE is not set. On the Slurm cluster, start the stack with slurm/docker_stack.sbatch (see README). On a dedicated server, set GPU_DEVICE in .env}"]
+          capabilities: [gpu]
+
 x-vllm: &vllm
-  # Same vLLM version as slurm/setup.sh. CUDA 13 build, needs NVIDIA driver 580 or newer
+  # Same vLLM version as scripts/setup.sh. CUDA 13 build, needs NVIDIA driver 580 or newer
   # (the -cu129 variant fails to import: its torchcodec library does not load).
-  # Entrypoint is `vllm serve`, so `command` starts with the model.
+  # docker/vllm-serve.sh runs `vllm serve <command>` and sets the GPU memory share from
+  # VLLM_GPU_GIB, so `command` starts with the model.
   image: vllm/vllm-openai:v0.31.0
+  entrypoint: ["/bin/bash", "/opt/pilot3/vllm-serve.sh"]
   restart: ${RESTART_POLICY:-unless-stopped}
   user: ${RUN_AS:-0:0}
   ipc: host                                # vLLM needs a large /dev/shm
@@ -31,18 +48,14 @@ x-vllm: &vllm
     - HF_TOKEN=${HF_TOKEN:-}               # not needed for the current (public) models
     - HF_HOME=/hf-cache
     - HOME=/tmp                            # writable for any RUN_AS user (vLLM/triton caches)
+    # GPU memory for vLLM in GiB. 19.5 runs Krikri with an 8192-token context and leaves
+    # ~3 GiB of a 24 GB GPU (22.5 GiB usable) for the retriever. GPU_MEM_FRACTION overrides it.
+    - VLLM_GPU_GIB=${VLLM_GPU_GIB:-19.5}
+    - GPU_MEM_FRACTION=${GPU_MEM_FRACTION:-}
   volumes:
+    - ./docker/vllm-serve.sh:/opt/pilot3/vllm-serve.sh:ro
     - ${HF_CACHE_DIR:-./hf-cache}:/hf-cache
-  deploy:
-    resources:
-      reservations:
-        devices:
-          - driver: nvidia
-            # Required, no default: stops a manual `docker compose up` on the cluster (e.g. on
-            # the login node). slurm/docker_stack.sbatch sets it to the job's GPU; on a
-            # dedicated server, set it in .env (e.g. GPU_DEVICE=0).
-            device_ids: ["${GPU_DEVICE:?GPU_DEVICE is not set. On the Slurm cluster, start the stack with slurm/docker_stack.sbatch (see README). On a dedicated server, set GPU_DEVICE in .env}"]
-            capabilities: [gpu]
+  deploy: *gpu
   healthcheck:
     test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
     interval: 15s
@@ -62,7 +75,6 @@ services:
       --host 0.0.0.0 --port 8000
       --dtype bfloat16
       --max-model-len ${MAX_MODEL_LEN:-8192}
-      --gpu-memory-utilization ${GPU_MEM_FRACTION:-0.40}
 
   vllm-salamandra:
     <<: *vllm
@@ -74,7 +86,6 @@ services:
       --host 0.0.0.0 --port 8000
       --dtype bfloat16
       --max-model-len ${MAX_MODEL_LEN:-8192}
-      --gpu-memory-utilization ${GPU_MEM_FRACTION:-0.40}
 
   server:
     build: ./pilot3
@@ -101,6 +112,8 @@ services:
       # The BGE-M3 retriever and its Chroma index (~2.4 GB), downloaded on first start.
       - ${HF_CACHE_DIR:-./hf-cache}:/hf-cache
     command: uvicorn server:app --host 0.0.0.0 --port 8000
+    # The retriever runs on the same GPU as vLLM (fp16, ~2 GB incl. CUDA context).
+    deploy: *gpu
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 15s
@@ -128,6 +141,20 @@ services:
     volumes:
       # User database (ip.db), chat history and the task/model configuration.
       - ./playground-data:/data:rw
+    networks:
+      - pilot3
+
+  tunnel:
+    # Cloudflare quick tunnel: no account needed. Prints a random public URL
+    # (https://<words>.trycloudflare.com) in its log; it changes on every start. Traffic goes
+    # through Cloudflare. Only the outbound connection is needed, no open port on this host.
+    image: cloudflare/cloudflared:2026.11.2
+    container_name: pilot3-tunnel
+    profiles: ["public"]
+    restart: ${RESTART_POLICY:-unless-stopped}
+    depends_on:
+      - ui
+    command: tunnel --no-autoupdate --url http://pilot3-ui:8086
     networks:
       - pilot3
 

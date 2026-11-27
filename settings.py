@@ -31,7 +31,11 @@ class LLMEntry:
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file='.env', extra='ignore')
-    PERSISTENT_DATA_ROOT: str = os.environ.get("PERSISTENT_DATA", "/playground-data")
+    # Docker sets /data, scripts/run_local_gpu.sh sets <repo>/playground-data; without either,
+    # use the repo's own folder rather than an absolute path.
+    PERSISTENT_DATA_ROOT: str = os.environ.get(
+        "PERSISTENT_DATA", os.path.join(os.path.dirname(os.path.abspath(__file__)), "playground-data")
+    )
     LANCEDB_DIRECTORY: str = f"{PERSISTENT_DATA_ROOT}/lancedb"
     LANCEDB_TABLE_NAME: str = "table"
     VECTOR_COLUMN_NAME: str = "embedding"

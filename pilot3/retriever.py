@@ -38,6 +38,9 @@ RETRIEVER_SPECS = {
 }
 
 _device = "cuda" if torch.cuda.is_available() else "cpu"
+# On the GPU, run the query encoder in half precision: half the memory (BGE-M3 ~1.1 GB instead
+# of ~2.3 GB), same results to about 3 decimals. Set RETRIEVER_FP16=0 to keep fp32.
+_fp16 = _device == "cuda" and os.environ.get("RETRIEVER_FP16", "1") == "1"
 
 
 def _load_bge_m3(model_id: str) -> SentenceTransformer:
@@ -47,14 +50,14 @@ def _load_bge_m3(model_id: str) -> SentenceTransformer:
     read. The architecture is fixed (encoder, CLS pooling, normalization), so build it directly.
     """
     try:
-        return SentenceTransformer(model_id)
+        return SentenceTransformer(model_id, device="cpu")
     except ModuleNotFoundError:
         path = snapshot_download(model_id)
         return SentenceTransformer(modules=[
             models.Transformer(path, max_seq_length=512),
             models.Pooling(1024, pooling_mode="cls"),
             models.Normalize(),
-        ])
+        ], device="cpu")
 
 
 class Retriever:
@@ -66,10 +69,17 @@ class Retriever:
         self.last_turns = spec["last_turns"]
         self.separator = " [SEP] "
 
+        # Load on the CPU and convert there, so the fp32 weights never take GPU memory
+        # (matters on 24 GB cards shared with vLLM).
         if retriever_type == "bge":
-            self.model = _load_bge_m3(spec["model_id"]).to(_device)
+            self.model = _load_bge_m3(spec["model_id"])
         else:
-            self.model = SentenceTransformer(spec["model_id"]).to(_device)
+            self.model = SentenceTransformer(spec["model_id"], device="cpu")
+        if _fp16:
+            self.model.half()
+        self.model.to(_device)
+        print(f"[RETRIEVER:{retriever_type}] {spec['model_id']} on {_device}"
+              f"{' (fp16)' if _fp16 else ''}")
         # Long contexts keep the most recent turns.
         self.model.tokenizer.truncation_side = "left"
 
@@ -81,8 +91,10 @@ class Retriever:
         else:
             self.collection = client.get_or_create_collection(
                 name=spec["collection"],
+                # Required by the collection's config but unused (we pass query embeddings):
+                # keep it on the CPU so it takes no GPU memory.
                 embedding_function=embedding_functions.SentenceTransformerEmbeddingFunction(
-                    model_name=LABSE_MODEL_NAME
+                    model_name=LABSE_MODEL_NAME, device="cpu"
                 ),
             )
 
@@ -92,7 +104,7 @@ class Retriever:
             features = self.model.tokenize(text)
             features = batch_to_device(features, _device)
             embedding = self.model(features)["sentence_embedding"]
-        return embedding.detach().cpu().squeeze().numpy()
+        return embedding.detach().float().cpu().squeeze().numpy()
 
     def retrieve(self, dialog_history: list[str], n_results: int = None) -> dict:
         turns = dialog_history[-self.last_turns:] if self.last_turns else dialog_history

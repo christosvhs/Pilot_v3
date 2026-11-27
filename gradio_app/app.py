@@ -548,7 +548,7 @@ with gr.Blocks(theme=gr.themes.Monochrome(), css=settings.CSS, js=settings.JS_CO
     # --- Playground Events ---
     _VALIDATE_INPUTS = [input_textbox, llm_name, docs_k, temp, top_p, index_name, task_config, audio_qa_mode, text_llm_name]
     _INTERACT_INPUTS = [chatbot, input_textbox, llm_name, docs_k, temp, top_p, max_tokens, index_name, system_prompt, task_config, language_dropdown, audio_qa_mode, text_llm_name]
-    _INTERACT_OUTPUTS = [chatbot, context_html, rag_column, input_textbox, raw_docs_state]
+    _INTERACT_OUTPUTS = [chatbot, context_html, rag_column, input_textbox, raw_docs_state, gen_status]
     _LOCK_OUTPUTS = [input_textbox, submit_btn, llm_name, task_config, gen_status]
 
     for _trigger in (submit_btn.click, input_textbox.submit, hidden_submit_btn.click):
@@ -557,7 +557,9 @@ with gr.Blocks(theme=gr.themes.Monochrome(), css=settings.CSS, js=settings.JS_CO
         ).success(
             lock_ui_for_generation, [llm_name, task_config], _LOCK_OUTPUTS
         ).then(
-            interact, _INTERACT_INPUTS, _INTERACT_OUTPUTS
+            # No Gradio limit here: requests from all users run at once and wait in our own
+            # first-come-first-served line (pilot3_turns), which tells users their place.
+            interact, _INTERACT_INPUTS, _INTERACT_OUTPUTS, concurrency_limit=None
         ).then(
             unlock_ui_after_generation, None, _LOCK_OUTPUTS
         )
