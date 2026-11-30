@@ -16,6 +16,7 @@ playground-data/lancedb/
 .venv-vllm/
 logs/
 hf-cache/
+storage/
 # Per-user chat history and editor files
 playground-data/workspaces/
 .idea/

@@ -25,16 +25,24 @@ set -euo pipefail
 REPO="${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$REPO"
 
-# Run only where a GPU is visible: a Slurm GPU job or a dedicated GPU server, never the
-# cluster's login node (which has none).
-if ! nvidia-smi -L >/dev/null 2>&1; then
-    echo "No GPU visible on $(hostname). On the cluster, run this inside a GPU job (srun/sbatch)." >&2
+# Pin GPU visibility for all child processes (vLLM and Pilot3 retriever).
+# PCI_BUS_ID ensures CUDA indices match nvidia-smi ordering.
+export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-7}"
+gpu_index="${CUDA_VISIBLE_DEVICES%%,*}"
+
+# Run only where the target GPU is visible: a Slurm GPU job or a dedicated GPU server,
+# never a cluster login node (which has none).
+if ! nvidia-smi -i "$gpu_index" --query-gpu=name --format=csv,noheader >/dev/null 2>&1; then
+    echo "GPU '$gpu_index' is not visible on $(hostname) (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES)." >&2
+    echo "Set CUDA_VISIBLE_DEVICES to an available GPU index/UUID, or run inside a GPU job." >&2
     exit 1
 fi
 
-# Pin the HF cache to the shared one setup.sh filled. Interactive shells on the GPU nodes get
-# HF_HOME from /etc/profile.d/ml_caches.sh, a node-local dir that may not be writable by us.
-export HF_HOME="${PILOT3_HF_HOME:-$HOME/.cache/huggingface}"
+# Pin all caches, HF downloads, compiler artifacts, and temp/upload dirs under
+# $PILOT3_STORAGE_DIR (default <repo>/storage) to match setup.sh and avoid writing to $HOME or /tmp.
+source "$REPO/scripts/storage_env.sh"
+echo "Storage root: $PILOT3_STORAGE_DIR (HF_HOME=$HF_HOME)"
 
 SALAMANDRA_HF_ID="${SALAMANDRA_HF_ID:-BSC-LT/salamandra-7b-instruct}"
 KRIKRI_HF_ID="${KRIKRI_HF_ID:-ilsp/Llama-Krikri-8B-Instruct}"
@@ -82,12 +90,32 @@ done
 # given; vLLM would then fail on startup with a less obvious error.
 n_vllm=$(( (ENABLE_SALAMANDRA == 1) + (ENABLE_KRIKRI == 1) ))
 # nvidia-smi ignores CUDA_VISIBLE_DEVICES, so query the first visible GPU explicitly.
-gpu_index="${CUDA_VISIBLE_DEVICES:-0}"; gpu_index="${gpu_index%%,*}"
-read -r used_mib total_mib < <(nvidia-smi -i "$gpu_index" --query-gpu=memory.used,memory.total --format=csv,noheader,nounits | tr -d ,)
+IFS=',' read -r gpu_name compute_cap used_mib total_mib < <(
+    nvidia-smi -i "$gpu_index" \
+        --query-gpu=name,compute_cap,memory.used,memory.total \
+        --format=csv,noheader,nounits
+)
+gpu_name="${gpu_name#"${gpu_name%%[![:space:]]*}"}"
+gpu_name="${gpu_name%"${gpu_name##*[![:space:]]}"}"
+compute_cap="${compute_cap//[[:space:]]/}"
+used_mib="${used_mib//[[:space:]]/}"
+total_mib="${total_mib//[[:space:]]/}"
+
+# bfloat16 requires Ampere+ (compute capability >= 8.0); older GPUs like Turing (SM 7.5,
+# Quadro RTX 6000) must use float16. Override explicitly via VLLM_DTYPE if needed.
+if [ -z "${VLLM_DTYPE:-}" ]; then
+    if awk -v cc="$compute_cap" 'BEGIN { exit !(cc + 0 < 8.0) }'; then
+        VLLM_DTYPE="float16"
+    else
+        VLLM_DTYPE="bfloat16"
+    fi
+fi
+
 if [ -z "${GPU_MEM_FRACTION:-}" ]; then
     GPU_MEM_FRACTION=$(awk -v g="$VLLM_GPU_GIB" -v t="$total_mib" 'BEGIN { printf "%.4f", g * 1024 / t }')
 fi
-echo "vLLM gets --gpu-memory-utilization $GPU_MEM_FRACTION of $(( total_mib / 1024 )) GiB per instance."
+echo "Target GPU $gpu_index: $gpu_name (compute cap $compute_cap, CUDA_DEVICE_ORDER=$CUDA_DEVICE_ORDER, CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES)"
+echo "vLLM gets --dtype $VLLM_DTYPE and --gpu-memory-utilization $GPU_MEM_FRACTION of $(( total_mib / 1024 )) GiB per instance."
 need_mib=$(awk -v t="$total_mib" -v f="$GPU_MEM_FRACTION" -v n="$n_vllm" 'BEGIN { printf "%d", t * f * n }')
 if [ $(( total_mib - used_mib )) -lt "$need_mib" ]; then
     echo "GPU on $(hostname) has $(( (total_mib - used_mib) / 1024 )) GiB free; vLLM needs ~$(( need_mib / 1024 )) GiB." >&2
@@ -121,13 +149,18 @@ wait_http() {  # url, name, pid, timeout_s
 }
 
 start_vllm() {  # hf_id, served_name, port, log_name
+    local extra_args=()
+    if [ -n "${VLLM_ATTENTION_BACKEND:-}" ]; then
+        extra_args+=(--attention-backend "$VLLM_ATTENTION_BACKEND")
+    fi
     # The venv's bin must be on PATH: FlashInfer JIT-compiles kernels with its `ninja`.
     PATH="$REPO/.venv-vllm/bin:$PATH" .venv-vllm/bin/vllm serve "$1" \
         --served-model-name "$2" \
         --host 127.0.0.1 --port "$3" \
-        --dtype bfloat16 \
+        --dtype "$VLLM_DTYPE" \
         --max-model-len "$MAX_MODEL_LEN" \
         --gpu-memory-utilization "$GPU_MEM_FRACTION" \
+        ${extra_args[@]+"${extra_args[@]}"} \
         > "$LOG_DIR/$4.log" 2>&1 &
     PIDS+=($!)
 }

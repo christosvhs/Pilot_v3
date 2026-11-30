@@ -27,3 +27,4 @@ pilot3
 **/.venv
 logs
 hf-cache
+storage

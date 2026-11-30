@@ -41,7 +41,7 @@ class Settings(BaseSettings):
     VECTOR_COLUMN_NAME: str = "embedding"
     TEXT_COLUMN_NAME: str = "text"
     METADATA: str = "metadata"
-    UPLOAD_DIR: str = "/tmp/uploads"
+    UPLOAD_DIR: str = os.path.join(os.environ.get("TMPDIR", "/tmp"), "uploads")
     TOP_K_RERANK: int = 5
     SUPPORTED_FILE_TYPES: list = ["pdf", "docx", "csv", "tsv", "html", "md", "txt", "jsonl"]
     RETRIEVER_ENDPOINT: str = "http://127.0.0.1:7997"
@@ -78,7 +78,7 @@ class Settings(BaseSettings):
     RETRIEVER_CONFIG_PATH: str = f"{PERSISTENT_DATA_ROOT}/configurations/retrievers.json"
     MODELS_PATH: str = f"{PERSISTENT_DATA_ROOT}/configurations/models.json"
     USER_WORKSPACES: str = f"{PERSISTENT_DATA_ROOT}/workspaces"
-    GENERIC_UPLOAD: str = f"/tmp"
+    GENERIC_UPLOAD: str = os.environ.get("TMPDIR", "/tmp")
     SQL_DB: str = f"{PERSISTENT_DATA_ROOT}/ip.db"
     ROOT_PATH: str = ""
     PATH_PREFIXES: List[str] = ["/dev"]

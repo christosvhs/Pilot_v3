@@ -12,14 +12,17 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=CHANGE_ME
-WorkingDirectory=/opt/eloquence-interactive-playground
-# GPU to use (index as in nvidia-smi).
-Environment=CUDA_VISIBLE_DEVICES=0
+WorkingDirectory=/media/SSD_2TB/cvlachos_software/ELOQUENCE_Pilot_v3
+# GPU to use (PCI_BUS_ID ordering matches nvidia-smi).
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+Environment=CUDA_VISIBLE_DEVICES=7
 # Optional overrides, see the deployment guide:
 #Environment=UI_PORT=8086
+#Environment=VLLM_DTYPE=float16
 #Environment=GPU_MEM_FRACTION=0.40
-#Environment=PILOT3_HF_HOME=/data/hf-cache
-ExecStart=/bin/bash /opt/eloquence-interactive-playground/scripts/run_local_gpu.sh
+#Environment=PILOT3_STORAGE_DIR=/media/SSD_2TB/cvlachos_software/ELOQUENCE_Pilot_v3/storage
+#Environment=PILOT3_HF_HOME=/media/SSD_2TB/cvlachos_software/ELOQUENCE_Pilot_v3/storage/hf-cache
+ExecStart=/bin/bash /media/SSD_2TB/cvlachos_software/ELOQUENCE_Pilot_v3/scripts/run_local_gpu.sh
 # The script exits when any service dies; systemd then restarts the whole stack.
 Restart=on-failure
 RestartSec=30

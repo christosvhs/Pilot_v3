@@ -8,27 +8,36 @@
 #   .venv-vllm     vLLM, serves Salamandra and Krikri behind an OpenAI-compatible API
 #   pilot3/.venv   the Pilot3 FastAPI pipeline (BGE-M3 retriever + Chroma)
 #   .venv-ip       the Interactive Playground UI
-# and downloads the LLMs into the HuggingFace cache ($PILOT3_HF_HOME, default ~/.cache/huggingface):
+# and downloads the LLMs into the HuggingFace cache ($PILOT3_HF_HOME, default <repo>/storage/hf-cache):
 # Krikri always, Salamandra only with ENABLE_SALAMANDRA=1 (it is off by default in run_local_gpu.sh).
+# All uv, pip, Python, HF, and temporary files stay under $PILOT3_STORAGE_DIR (default <repo>/storage).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 
-# Shared HF cache; must match run_local_gpu.sh. Overrides the node-local HF_HOME that
-# interactive shells on the GPU nodes get from /etc/profile.d/ml_caches.sh.
-export HF_HOME="${PILOT3_HF_HOME:-$HOME/.cache/huggingface}"
+# Shared storage/cache paths; must match run_local_gpu.sh. Overrides system-wide HF_HOME
+# and keeps uv/pip/HF/tmp data inside the repo storage directory instead of $HOME or /tmp.
+source "$REPO/scripts/storage_env.sh"
+echo "== Storage root: $PILOT3_STORAGE_DIR (HF_HOME=$HF_HOME)"
 
-VLLM_VERSION="${VLLM_VERSION:-0.31.0}"   # tested version; empty = latest
+VLLM_VERSION="${VLLM_VERSION:-0.19.1}"   # last release with CUDA 12.8 PyPI wheel (driver >= 570); empty = latest
 SALAMANDRA_HF_ID="${SALAMANDRA_HF_ID:-BSC-LT/salamandra-7b-instruct}"
 KRIKRI_HF_ID="${KRIKRI_HF_ID:-ilsp/Llama-Krikri-8B-Instruct}"
 
-# Run only where a GPU is visible: a Slurm GPU job or a dedicated GPU server, never the
-# cluster's login node (which has none).
-if ! nvidia-smi -L >/dev/null 2>&1; then
-    echo "No GPU visible on $(hostname). On the cluster, run this inside a GPU job (srun/sbatch)." >&2
+# Pin GPU visibility before touching CUDA/PyTorch. PCI_BUS_ID matches nvidia-smi indices.
+export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-7}"
+gpu_index="${CUDA_VISIBLE_DEVICES%%,*}"
+
+# Run only where the target GPU is visible: a Slurm GPU job or a dedicated GPU server,
+# never a cluster login node (which has none).
+if ! gpu_name="$(nvidia-smi -i "$gpu_index" --query-gpu=name --format=csv,noheader 2>/dev/null)"; then
+    echo "GPU '$gpu_index' is not visible on $(hostname) (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES)." >&2
+    echo "Set CUDA_VISIBLE_DEVICES to an available GPU index/UUID, or run inside a GPU job." >&2
     exit 1
 fi
+echo "== Target GPU: index $gpu_index ($gpu_name, CUDA_DEVICE_ORDER=$CUDA_DEVICE_ORDER)"
 
 echo "== vLLM env (.venv-vllm)"
 [ -x .venv-vllm/bin/python ] || uv venv --python 3.12 .venv-vllm

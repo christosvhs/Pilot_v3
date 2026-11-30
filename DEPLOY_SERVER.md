@@ -88,9 +88,9 @@ docker logs pilot3-tunnel 2>&1 | grep -o 'https://[a-z0-9-]*\.trycloudflare\.com
 | | Tested with | Notes |
 |---|---|---|
 | OS | Ubuntu, x86_64 | Any recent Linux with systemd |
-| GPU | 1x NVIDIA H100 80 GB, limited to 24 GB-card settings | 24 GB or more, with bf16 support (Ampere or newer, e.g. L4, A10, RTX 3090/4090). See [GPU memory](#gpu-memory) |
-| NVIDIA driver | 580 | Must support CUDA 12.9 or newer |
-| CUDA toolkit (`nvcc`) | 12.9, in `/usr/local/cuda` | vLLM compiles one sampling kernel on first start |
+| GPU | 1x NVIDIA H100 80 GB, limited to 24 GB-card settings; configured for Quadro RTX 6000 24 GB (Turing SM 7.5) | 24 GB or more. Native mode auto-selects `float16` on compute capability < 8.0 (e.g. Turing) and `bfloat16` on Ampere+. Docker mode requires bf16 (Ampere+). See [GPU memory](#gpu-memory) |
+| NVIDIA driver | 570+ (native) / 580+ (Docker) | Native setup pins `vllm==0.19.1` (CUDA 12.8 wheel, driver >= 570); Docker requires CUDA 12.9+ |
+| CUDA toolkit (`nvcc`) | 12.8+ (native) | vLLM/FlashInfer may compile kernels on first start |
 | RAM | 64 GB or more | |
 | Disk | ~45 GB native, ~65 GB Docker | ~18 GB models and indexes, plus ~20 GB Python environments (native) or ~46 GB images (Docker) |
 | Tools | `uv`, `curl`, `git` | Install uv: `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
@@ -125,8 +125,9 @@ bash scripts/setup.sh
 ```
 
 This creates three virtualenvs in the repo (`.venv-vllm`, `pilot3/.venv`, `.venv-ip`) and
-downloads the LLM to `~/.cache/huggingface`. To use a different cache location, set
-`PILOT3_HF_HOME=/path`, and set the same value in the systemd unit.
+stores all `uv`/Python/HuggingFace/runtime caches and temp files under `<repo>/storage`
+(models in `<repo>/storage/hf-cache`). To use a different storage or HF cache location, set
+`PILOT3_STORAGE_DIR=/path` or `PILOT3_HF_HOME=/path`, and set the same value in the systemd unit.
 
 The scripts run on any machine where `nvidia-smi` shows a GPU.
 
@@ -189,10 +190,15 @@ foreground runs:
 |---|---|---|
 | `UI_PORT` | `8086` | Port users connect to |
 | `KRIKRI_PORT`, `PILOT3_PORT` | `9002`, `8000` | Internal ports, change only on conflicts |
-| `CUDA_VISIBLE_DEVICES` | `0` | Which GPU to use |
+| `CUDA_DEVICE_ORDER` | `PCI_BUS_ID` | Keeps CUDA device indices aligned with `nvidia-smi` |
+| `CUDA_VISIBLE_DEVICES` | `7` | Which GPU to use (index or UUID from `nvidia-smi`) |
+| `VLLM_VERSION` | `0.19.1` | vLLM version installed by `setup.sh` (`0.19.1` uses CUDA 12.8 wheels for driver 570+) |
+| `VLLM_DTYPE` | auto (`float16` if SM < 8.0, else `bfloat16`) | Model dtype passed to `vllm serve` |
+| `VLLM_ATTENTION_BACKEND` | auto | Optional override for `--attention-backend` (e.g. `TRITON_ATTN` if FlashInfer JIT fails) |
 | `VLLM_GPU_GIB` | `19.5` | GPU memory for the LLM in GiB; the rest is left to the retriever. See [GPU memory](#gpu-memory) |
 | `MAX_MODEL_LEN` | `8192` | LLM context window in tokens |
-| `PILOT3_HF_HOME` | `~/.cache/huggingface` | Model cache, must match the one used by `setup.sh` |
+| `PILOT3_STORAGE_DIR` | `<repo>/storage` | Root directory for all caches (uv, Python, HF, vLLM/Triton/PyTorch) and temp/upload files |
+| `PILOT3_HF_HOME` | `<repo>/storage/hf-cache` | Model cache, must match the one used by `setup.sh` |
 
 ### GPU memory
 
