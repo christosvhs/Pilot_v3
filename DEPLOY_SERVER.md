@@ -189,6 +189,7 @@ foreground runs:
 | Variable | Default | Purpose |
 |---|---|---|
 | `UI_PORT` | `8086` | Port users connect to |
+| `PUBLIC_URL` | `1` | `1` to start a Cloudflare quick tunnel (`https://<random>.trycloudflare.com`) via `<repo>/storage/bin/cloudflared`; `0` to disable |
 | `KRIKRI_PORT`, `PILOT3_PORT` | `9002`, `8000` | Internal ports, change only on conflicts |
 | `CUDA_DEVICE_ORDER` | `PCI_BUS_ID` | Keeps CUDA device indices aligned with `nvidia-smi` |
 | `CUDA_VISIBLE_DEVICES` | `7` | Which GPU to use (index or UUID from `nvidia-smi`) |

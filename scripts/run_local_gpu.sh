@@ -50,10 +50,16 @@ KRIKRI_HF_ID="${KRIKRI_HF_ID:-ilsp/Llama-Krikri-8B-Instruct}"
 SALAMANDRA_NAME="${PILOT3_SALAMANDRA_MODEL:-salamandra-7b-instruct}"
 KRIKRI_NAME="${PILOT3_KRIKRI_MODEL:-Llama-Krikri-8B-Instruct}"
 
+SALAMANDRA_PORT_EXPLICIT="${SALAMANDRA_PORT:+1}"
+KRIKRI_PORT_EXPLICIT="${KRIKRI_PORT:+1}"
+PILOT3_PORT_EXPLICIT="${PILOT3_PORT:+1}"
 SALAMANDRA_PORT="${SALAMANDRA_PORT:-9001}"
 KRIKRI_PORT="${KRIKRI_PORT:-9002}"
 PILOT3_PORT="${PILOT3_PORT:-8000}"
 UI_PORT="${UI_PORT:-8086}"
+# Start a Cloudflare quick tunnel for a global https://<random>.trycloudflare.com URL.
+# Set PUBLIC_URL=0 to disable and use direct / SSH-forwarded access only.
+PUBLIC_URL="${PUBLIC_URL:-1}"
 
 # Salamandra's native window is 8192; Krikri supports more but we keep both equal so the
 # pipeline's single PILOT3_MODEL_MAX_CONTEXT applies to whichever is selected.
@@ -79,12 +85,44 @@ for venv in .venv-vllm pilot3/.venv .venv-ip; do
 done
 
 port_in_use() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
-for p in "$SALAMANDRA_PORT" "$KRIKRI_PORT" "$PILOT3_PORT" "$UI_PORT"; do
-    if port_in_use "$p"; then
-        echo "Port $p is already in use on $(hostname). Override it, e.g. SALAMANDRA_PORT=19001." >&2
+RESERVED_PORTS=""
+port_taken() { port_in_use "$1" || [[ " $RESERVED_PORTS " == *" $1 "* ]]; }
+# Internal-only ports (vLLM and Pilot3 pipeline on 127.0.0.1) auto-select a free fallback
+# port when not explicitly overridden, avoiding conflicts on shared GPU servers.
+resolve_internal_port() {  # var_name, explicit_flag, fallback_start
+    local var=$1 explicit=$2 fallback=$3
+    local cur="${!var}"
+    if ! port_taken "$cur"; then
+        RESERVED_PORTS="$RESERVED_PORTS $cur"
+        return 0
+    fi
+    if [ -n "$explicit" ]; then
+        echo "Port $cur ($var) is already in use on $(hostname). Choose another value for $var." >&2
         exit 1
     fi
-done
+    local p=$fallback
+    while port_taken "$p"; do
+        p=$((p + 1))
+        if [ "$p" -ge 65000 ]; then
+            echo "Could not find a free port for $var." >&2
+            exit 1
+        fi
+    done
+    echo "Port $cur ($var) is already in use; using $p instead."
+    printf -v "$var" '%s' "$p"
+    RESERVED_PORTS="$RESERVED_PORTS $p"
+}
+check_port() {  # var_name, port
+    if port_taken "$2"; then
+        echo "Port $2 ($1) is already in use on $(hostname). Override it, e.g. $1=$(( $2 + 10000 ))." >&2
+        exit 1
+    fi
+    RESERVED_PORTS="$RESERVED_PORTS $2"
+}
+check_port UI_PORT "$UI_PORT"
+[ "$ENABLE_SALAMANDRA" = "1" ] && resolve_internal_port SALAMANDRA_PORT "$SALAMANDRA_PORT_EXPLICIT" 19001
+[ "$ENABLE_KRIKRI" = "1" ] && resolve_internal_port KRIKRI_PORT "$KRIKRI_PORT_EXPLICIT" 19002
+resolve_internal_port PILOT3_PORT "$PILOT3_PORT_EXPLICIT" 18000
 
 # Processes outside Slurm (e.g. Docker containers on the node) can occupy the GPU we were
 # given; vLLM would then fail on startup with a less obvious error.
@@ -125,11 +163,15 @@ if [ $(( total_mib - used_mib )) -lt "$need_mib" ]; then
 fi
 
 PIDS=()
+TUNNEL_PID=""
+URL_FILE="$REPO/logs/pilot3-url-latest.txt"
 cleanup() {
     trap - EXIT INT TERM
     echo "Stopping services..."
+    [ -n "$TUNNEL_PID" ] && kill "$TUNNEL_PID" 2>/dev/null || true
     for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
     wait 2>/dev/null || true
+    rm -f "$URL_FILE"
 }
 trap cleanup EXIT INT TERM
 
@@ -184,8 +226,16 @@ fi
     if [ "$ENABLE_SALAMANDRA" = "1" ]; then fallback_port="$SALAMANDRA_PORT"; else fallback_port="$KRIKRI_PORT"; fi
     export LLM_API_BASE="http://127.0.0.1:$fallback_port/v1"
     export LLM_API_KEY=EMPTY
-    export PILOT3_SALAMANDRA_API_BASE="http://127.0.0.1:$SALAMANDRA_PORT/v1"
-    export PILOT3_KRIKRI_API_BASE="http://127.0.0.1:$KRIKRI_PORT/v1"
+    if [ "$ENABLE_SALAMANDRA" = "1" ]; then
+        export PILOT3_SALAMANDRA_API_BASE="http://127.0.0.1:$SALAMANDRA_PORT/v1"
+    else
+        unset PILOT3_SALAMANDRA_API_BASE
+    fi
+    if [ "$ENABLE_KRIKRI" = "1" ]; then
+        export PILOT3_KRIKRI_API_BASE="http://127.0.0.1:$KRIKRI_PORT/v1"
+    else
+        unset PILOT3_KRIKRI_API_BASE
+    fi
     export PILOT3_SALAMANDRA_MODEL="$SALAMANDRA_NAME"
     export PILOT3_KRIKRI_MODEL="$KRIKRI_NAME"
     export PILOT3_MODEL_MAX_CONTEXT="$MAX_MODEL_LEN"
@@ -211,11 +261,76 @@ wait_http "http://127.0.0.1:$PILOT3_PORT/health" "Pilot3 pipeline" "${PIDS[-1]}"
 PIDS+=($!)
 wait_http "http://127.0.0.1:$UI_PORT/" "Playground UI" "${PIDS[-1]}" 600
 
-NODE="$(hostname)"
-cat <<EOF
+ensure_cloudflared() {
+    if command -v cloudflared >/dev/null 2>&1; then
+        return 0
+    fi
+    local arch tmp_bin
+    case "$(uname -m)" in
+        x86_64|amd64) arch="amd64" ;;
+        aarch64|arm64) arch="arm64" ;;
+        *) echo "Unsupported architecture $(uname -m) for cloudflared." >&2; return 1 ;;
+    esac
+    echo "Downloading cloudflared (linux-$arch) into $PILOT3_BIN_DIR..."
+    tmp_bin="$PILOT3_BIN_DIR/cloudflared.tmp.$$"
+    curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$arch" -o "$tmp_bin" || {
+        rm -f "$tmp_bin"
+        return 1
+    }
+    chmod +x "$tmp_bin"
+    mv "$tmp_bin" "$PILOT3_BIN_DIR/cloudflared"
+}
 
-All services are up on $NODE. Logs: $LOG_DIR
-UI: http://$NODE:$UI_PORT
+PUBLIC_LINK=""
+if [ "$PUBLIC_URL" = "1" ]; then
+    if ensure_cloudflared; then
+        cf_home="$PILOT3_STORAGE_DIR/config/cloudflared"
+        mkdir -p "$cf_home"
+        cf_args=(tunnel --no-autoupdate --url "http://127.0.0.1:$UI_PORT")
+        if [ -n "${CLOUDFLARED_PROTOCOL:-}" ]; then
+            cf_args+=(--protocol "$CLOUDFLARED_PROTOCOL")
+        fi
+        (
+            export HOME="$cf_home"
+            exec cloudflared "${cf_args[@]}"
+        ) > "$LOG_DIR/cloudflared.log" 2>&1 &
+        TUNNEL_PID=$!
+
+        echo -n "Waiting for Cloudflare public link"
+        for _ in $(seq 1 60); do
+            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+                echo; echo "cloudflared exited early; see $LOG_DIR/cloudflared.log" >&2
+                break
+            fi
+            PUBLIC_LINK="$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$LOG_DIR/cloudflared.log" 2>/dev/null | head -1 || true)"
+            if [ -n "$PUBLIC_LINK" ]; then
+                echo " ready"
+                printf '%s\n' "$PUBLIC_LINK" > "$LOG_DIR/public-url.txt"
+                printf '%s\n' "$PUBLIC_LINK" > "$URL_FILE"
+                break
+            fi
+            sleep 2; echo -n "."
+        done
+        if [ -z "$PUBLIC_LINK" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
+            echo
+            echo "No public link after 2 minutes; see $LOG_DIR/cloudflared.log (try CLOUDFLARED_PROTOCOL=http2 if UDP 7844 is blocked)." >&2
+        fi
+    else
+        echo "Could not install cloudflared; continuing without a public link." >&2
+    fi
+fi
+
+NODE="$(hostname)"
+echo
+echo "All services are up on $NODE. Logs: $LOG_DIR"
+if [ -n "$PUBLIC_LINK" ]; then
+    echo
+    echo "    Public link (anyone with it can open the login page):  $PUBLIC_LINK"
+    echo "    Also saved in $URL_FILE"
+    echo
+fi
+cat <<EOF
+Local UI: http://$NODE:$UI_PORT
 If that address is not reachable from your machine, forward the port over SSH, e.g.:
   ssh -N -L $UI_PORT:$NODE:$UI_PORT <user>@<host you can ssh to>
 then open http://localhost:$UI_PORT  (Task configuration: "Pilot3 RAG (Call Center)").

@@ -44,7 +44,24 @@ if ! command -v uv >/dev/null 2>&1; then
     echo "== Installing uv into $PILOT3_BIN_DIR"
     UV_UNMANAGED_INSTALL="$PILOT3_BIN_DIR" curl -LsSf https://astral.sh/uv/install.sh | sh
 fi
-echo "== Tools: uv=$(command -v uv) nvcc=$(command -v nvcc || echo not-found)"
+# Ensure cloudflared is available in $PILOT3_BIN_DIR for the public URL quick tunnel.
+if [ "${PUBLIC_URL:-1}" = "1" ] && ! command -v cloudflared >/dev/null 2>&1; then
+    case "$(uname -m)" in
+        x86_64|amd64) _cf_arch="amd64" ;;
+        aarch64|arm64) _cf_arch="arm64" ;;
+        *) _cf_arch="" ;;
+    esac
+    if [ -n "$_cf_arch" ]; then
+        echo "== Installing cloudflared (linux-$_cf_arch) into $PILOT3_BIN_DIR"
+        _cf_tmp="$PILOT3_BIN_DIR/cloudflared.tmp.$$"
+        curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$_cf_arch" -o "$_cf_tmp"
+        chmod +x "$_cf_tmp"
+        mv "$_cf_tmp" "$PILOT3_BIN_DIR/cloudflared"
+        unset _cf_tmp
+    fi
+    unset _cf_arch
+fi
+echo "== Tools: uv=$(command -v uv) nvcc=$(command -v nvcc || echo not-found) cloudflared=$(command -v cloudflared || echo not-found)"
 
 echo "== vLLM env (.venv-vllm)"
 [ -x .venv-vllm/bin/python ] || uv venv --python 3.12 .venv-vllm
