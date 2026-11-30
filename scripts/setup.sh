@@ -39,6 +39,13 @@ if ! gpu_name="$(nvidia-smi -i "$gpu_index" --query-gpu=name --format=csv,nohead
 fi
 echo "== Target GPU: index $gpu_index ($gpu_name, CUDA_DEVICE_ORDER=$CUDA_DEVICE_ORDER)"
 
+# Ensure uv is available; if missing, install it into $PILOT3_BIN_DIR without touching $HOME.
+if ! command -v uv >/dev/null 2>&1; then
+    echo "== Installing uv into $PILOT3_BIN_DIR"
+    UV_UNMANAGED_INSTALL="$PILOT3_BIN_DIR" curl -LsSf https://astral.sh/uv/install.sh | sh
+fi
+echo "== Tools: uv=$(command -v uv) nvcc=$(command -v nvcc || echo not-found)"
+
 echo "== vLLM env (.venv-vllm)"
 [ -x .venv-vllm/bin/python ] || uv venv --python 3.12 .venv-vllm
 VIRTUAL_ENV="$REPO/.venv-vllm" uv pip install "vllm${VLLM_VERSION:+==$VLLM_VERSION}" "huggingface_hub[cli]"

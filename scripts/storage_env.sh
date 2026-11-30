@@ -11,6 +11,31 @@ if [ -z "${REPO:-}" ]; then
 fi
 
 export PILOT3_STORAGE_DIR="${PILOT3_STORAGE_DIR:-$REPO/storage}"
+export PILOT3_BIN_DIR="$PILOT3_STORAGE_DIR/bin"
+
+# Prepend repo-local bin dir (e.g. for uv installed under storage/bin) to PATH.
+case ":$PATH:" in
+    *":$PILOT3_BIN_DIR:"*) ;;
+    *) export PATH="$PILOT3_BIN_DIR:$PATH" ;;
+esac
+
+# Expose system CUDA toolkit (nvcc) for FlashInfer/vLLM kernel JIT when it is installed
+# under /usr/local/cuda* but not on the default login or systemd PATH.
+if [ -z "${CUDA_HOME:-}" ]; then
+    for _cuda_dir in /usr/local/cuda /usr/local/cuda-12.8 /usr/local/cuda-12; do
+        if [ -x "$_cuda_dir/bin/nvcc" ]; then
+            export CUDA_HOME="$_cuda_dir"
+            break
+        fi
+    done
+    unset _cuda_dir
+fi
+if [ -n "${CUDA_HOME:-}" ] && [ -d "$CUDA_HOME/bin" ]; then
+    case ":$PATH:" in
+        *":$CUDA_HOME/bin:"*) ;;
+        *) export PATH="$CUDA_HOME/bin:$PATH" ;;
+    esac
+fi
 
 # HuggingFace models, Chroma indexes, and sentence-transformers cache.
 # Overrides any system-wide HF_* variables (e.g. from /etc/profile.d).
@@ -61,6 +86,7 @@ if [ -z "${VLLM_RPC_BASE_PATH:-}" ] && [ "${#TMPDIR}" -gt 65 ] && [ -w /tmp ]; t
 fi
 
 mkdir -p \
+    "$PILOT3_BIN_DIR" \
     "$HF_HOME" \
     "$XDG_CACHE_HOME" \
     "$XDG_CONFIG_HOME" \
