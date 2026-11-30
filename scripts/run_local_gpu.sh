@@ -142,7 +142,7 @@ total_mib="${total_mib//[[:space:]]/}"
 # bfloat16 requires Ampere+ (compute capability >= 8.0); older GPUs like Turing (SM 7.5,
 # Quadro RTX 6000) must use float16. Override explicitly via VLLM_DTYPE if needed.
 if [ -z "${VLLM_DTYPE:-}" ]; then
-    if awk -v cc="$compute_cap" 'BEGIN { exit !(cc + 0 < 8.0) }'; then
+    if LC_ALL=C awk -v cc="$compute_cap" 'BEGIN { exit !(cc + 0 < 8.0) }'; then
         VLLM_DTYPE="float16"
     else
         VLLM_DTYPE="bfloat16"
@@ -150,11 +150,11 @@ if [ -z "${VLLM_DTYPE:-}" ]; then
 fi
 
 if [ -z "${GPU_MEM_FRACTION:-}" ]; then
-    GPU_MEM_FRACTION=$(awk -v g="$VLLM_GPU_GIB" -v t="$total_mib" 'BEGIN { printf "%.4f", g * 1024 / t }')
+    GPU_MEM_FRACTION=$(LC_ALL=C awk -v g="$VLLM_GPU_GIB" -v t="$total_mib" 'BEGIN { printf "%.4f", g * 1024 / t }')
 fi
 echo "Target GPU $gpu_index: $gpu_name (compute cap $compute_cap, CUDA_DEVICE_ORDER=$CUDA_DEVICE_ORDER, CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES)"
 echo "vLLM gets --dtype $VLLM_DTYPE and --gpu-memory-utilization $GPU_MEM_FRACTION of $(( total_mib / 1024 )) GiB per instance."
-need_mib=$(awk -v t="$total_mib" -v f="$GPU_MEM_FRACTION" -v n="$n_vllm" 'BEGIN { printf "%d", t * f * n }')
+need_mib=$(LC_ALL=C awk -v t="$total_mib" -v f="$GPU_MEM_FRACTION" -v n="$n_vllm" 'BEGIN { printf "%d", t * f * n }')
 if [ $(( total_mib - used_mib )) -lt "$need_mib" ]; then
     echo "GPU on $(hostname) has $(( (total_mib - used_mib) / 1024 )) GiB free; vLLM needs ~$(( need_mib / 1024 )) GiB." >&2
     echo "It is used by other processes. On Slurm, resubmit with --exclude=$(hostname);" >&2
